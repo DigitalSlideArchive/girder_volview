@@ -35,7 +35,9 @@ worktrees.
 | branch client | the VolView worktree sharing this worktree's name | `COMPAT_BRANCH_VOLVIEW` |
 
 Name the two worktrees alike and the harness finds both. The baseline client's
-sha comes from the baseline backend's dependency pin, keeping the pair aligned.
+sha comes from the baseline backend's dependency pin, keeping the pair aligned:
+a dev build carries the sha in its version, and a release pin such as `4.6.0`
+resolves through the npm registry's published `gitHead`.
 
 Because the baseline tracks the integration branch, running the harness *from*
 an integration-branch worktree with the pinned client would compare a pair

@@ -7,7 +7,7 @@
     "license": "Apache-2.0",
     "dependencies": {
         "copy-webpack-plugin": "^4.5.2",
-        "volview": "4.5.4-dev.a9a2420f934415e15d991692998b11ccc06f41ac.0"
+        "volview": "4.6.0"
     },
     "peerDependencies": {
         "@girder/core": "*"
