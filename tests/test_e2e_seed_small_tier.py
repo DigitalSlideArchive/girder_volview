@@ -163,3 +163,14 @@ def test_cached_pinned_series_are_evenly_spaced(pick):
     """Runs only for series in the local `seed.py fetch` cache."""
     files = seed.series_instances(pick)
     assert seed.spacing_problem(seed.slice_positions(files)) is None
+
+
+def test_a_partly_downloaded_series_is_fetched_again(tmp_path, monkeypatch):
+    """fetch must not skip a series that an interrupted download left short."""
+    manifest, files = _synthetic_seed(tmp_path, monkeypatch, [("CT", 5)])
+    pick = manifest["trial"][0]
+    assert seed.series_complete(pick)
+
+    files[pick["SeriesInstanceUID"]][0].unlink()
+
+    assert not seed.series_complete(pick)

@@ -576,7 +576,10 @@ def cmd_fetch(args) -> None:
     )
 
     wanted = [p["SeriesInstanceUID"] for p in picks]
-    missing = [uid for uid in wanted if not list(series_dir(uid).glob("*.dcm"))]
+    # A series counts as present only when every pinned instance is there, so
+    # an interrupted download is fetched again rather than failing verification
+    # on every later run.
+    missing = [p["SeriesInstanceUID"] for p in picks if not series_complete(p)]
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if missing and not args.force:
@@ -608,6 +611,14 @@ def cmd_fetch(args) -> None:
     else:
         prepare_developer_examples(args.force)
         write_attribution(picks)
+
+
+def series_complete(pick: dict) -> bool:
+    """Whether the local cache holds every instance this pick needs."""
+    count = len(list(series_dir(pick["SeriesInstanceUID"]).glob("*.dcm")))
+    if pick["Modality"] == "US":
+        return count >= pick["clip_count"]
+    return count == pick["instanceCount"]
 
 
 def verify_fetch(picks: list[dict]) -> None:
@@ -642,7 +653,8 @@ def verify_fetch(picks: list[dict]) -> None:
             if len(files) != p["instanceCount"]:
                 problems.append(
                     f"{slot}: {len(files)} instances, "
-                    f"manifest pins {p['instanceCount']}"
+                    f"manifest pins {p['instanceCount']} "
+                    "(re-run `seed.py fetch` to download it again)"
                 )
                 continue
             # VolView warns about a series that does not sample one regular
@@ -969,10 +981,16 @@ def cmd_stage(args) -> None:
     planned = {obj["key"] for obj in plan["objects"]}
     stale = sorted(k for k in existing if k.startswith("trial/") and k not in planned)
     for start in range(0, len(stale), 1000):
-        s3.delete_objects(
+        result = s3.delete_objects(
             Bucket=BUCKET,
             Delete={"Objects": [{"Key": k} for k in stale[start : start + 1000]]},
         )
+        if result.get("Errors"):
+            failed = [f"{e.get('Key')}: {e.get('Message')}" for e in result["Errors"]]
+            die(
+                f"Could not remove {len(failed)} stale trial objects, which `seed` "
+                f"would import: {failed[:3]}"
+            )
     if stale:
         log(f"Removed {len(stale)} stale trial objects from earlier seeds.")
 

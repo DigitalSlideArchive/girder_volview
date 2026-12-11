@@ -177,15 +177,17 @@ preflight() {
         false) problems+=("DSA_DISABLE_ANONYMOUS_ACCESS=false, but $anonymous. Unset it or set it to true ($example)") ;;
         *) problems+=("DSA_DISABLE_ANONYMOUS_ACCESS must be true or false, not '$DSA_DISABLE_ANONYMOUS_ACCESS' ($example)") ;;
     esac
-    if [[ $SKIP_DEPLOY -eq 0 ]]; then
+    if [[ $SKIP_DEPLOY -eq 0 && ${DSA_DISABLE_ANONYMOUS_ACCESS:-true} == true ]]; then
         if [[ -z ${DSA_DEVOPS:-} ]]; then
             problems+=("DSA_DEVOPS is not set ($example)")
         elif files=$("$REPO/script/compose-files" 2>&1); then
-            [[ :$files: == *"/hardened.override.yml:"* ]] || \
-                problems+=("the deploy would not layer script/hardened.override.yml, but $anonymous ($example)")
+            local hardened=0
             while IFS= read -r f; do
+                [[ $(basename -- "${f:-.}") != hardened.override.yml ]] || hardened=1
                 [[ -z $f || -f $f ]] || problems+=("compose file does not exist: $f (check DSA_COMPOSE_FILES; $example)")
             done <<< "${files//:/$'\n'}"
+            [[ $hardened -eq 1 ]] || \
+                problems+=("the deploy would not layer script/hardened.override.yml, but $anonymous ($example)")
         else
             problems+=("$files")
         fi

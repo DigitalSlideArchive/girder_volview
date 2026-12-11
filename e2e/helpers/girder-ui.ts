@@ -24,12 +24,15 @@ function responsePage(response: Response): Page | null {
 // popup is created: a second launch in one context boots from cached app JS and
 // can fetch its manifest before a waiter attached to the popup page would be.
 function watchLaunch(page: Page): { popup: Promise<Page>; manifest: Promise<Response> } {
+  // Pages open now, the opener and any earlier VolView popup, cannot be the new
+  // launch; an earlier popup that reloads must not satisfy this waiter.
+  const existing = new Set(page.context().pages());
   const popup = page.waitForEvent('popup');
   const manifest = page.context().waitForEvent('response', {
     predicate: (response) => {
       if (!isManifestGet(response)) return false;
       const from = responsePage(response);
-      return from !== null && from !== page;
+      return from !== null && !existing.has(from);
     },
   });
   // A gesture that fails before opening VolView leaves these unawaited.

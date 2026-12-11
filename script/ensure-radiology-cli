@@ -101,7 +101,7 @@ cli_tree_revision() {
     fi
     dirty=$( (
         cd "$CLI_REPO"
-        git diff HEAD --binary
+        git diff --no-ext-diff --no-textconv --binary HEAD
         git ls-files --others --exclude-standard -z | LC_ALL=C sort -z \
             | xargs -0 -r sha256sum
     ) | sha256sum | cut -c1-12)
