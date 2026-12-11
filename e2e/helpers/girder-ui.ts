@@ -1,4 +1,4 @@
-import { Page, expect } from '@playwright/test';
+import { Page, Response, expect } from '@playwright/test';
 import { CONFIG } from './config';
 import { isManifestGet, requireManifestJson } from './manifest';
 
@@ -10,16 +10,50 @@ import { isManifestGet, requireManifestJson } from './manifest';
 // A VolView popup plus the valid manifest its boot fetched.
 export type VolViewLaunch = { popup: Page; manifest: Promise<any> };
 
-async function watchManifest(popup: Page): Promise<any> {
-  const response = await popup.waitForResponse(isManifestGet);
-  return requireManifestJson(response);
+// The page a response was fetched for, or null (a service worker has none).
+function responsePage(response: Response): Page | null {
+  try {
+    return response.frame().page();
+  } catch {
+    return null;
+  }
 }
 
-async function toLaunch(popupPromise: Promise<Page>): Promise<VolViewLaunch> {
-  const popup = await popupPromise;
-  // Attach BEFORE the app boots far enough to fetch the manifest — the popup
-  // event fires at window creation, megabytes of app JS before any fetch.
-  const manifest = watchManifest(popup);
+// Start watching for a launch BEFORE the gesture that opens the popup. The
+// manifest waiter lives on the browser context, so it already listens when the
+// popup is created: a second launch in one context boots from cached app JS and
+// can fetch its manifest before a waiter attached to the popup page would be.
+function watchLaunch(page: Page): { popup: Promise<Page>; manifest: Promise<Response> } {
+  // Pages open now, the opener and any earlier VolView popup, cannot be the new
+  // launch; an earlier popup that reloads must not satisfy this waiter.
+  const existing = new Set(page.context().pages());
+  const popup = page.waitForEvent('popup');
+  const manifest = page.context().waitForEvent('response', {
+    predicate: (response) => {
+      if (!isManifestGet(response)) return false;
+      const from = responsePage(response);
+      return from !== null && !existing.has(from);
+    },
+  });
+  // A gesture that fails before opening VolView leaves these unawaited.
+  popup.catch(() => {});
+  manifest.catch(() => {});
+  return { popup, manifest };
+}
+
+async function toLaunch(watched: {
+  popup: Promise<Page>;
+  manifest: Promise<Response>;
+}): Promise<VolViewLaunch> {
+  const popup = await watched.popup;
+  const manifest = watched.manifest.then((response) => {
+    if (responsePage(response) !== popup) {
+      throw new Error(`manifest ${response.url()} was fetched by another page than the VolView popup`);
+    }
+    return requireManifestJson(response);
+  });
+  // Launches that never read the manifest must not leave a rejection unhandled.
+  manifest.catch(() => {});
   await popup.waitForLoadState('domcontentloaded');
   return { popup, manifest };
 }
@@ -143,17 +177,17 @@ export async function expectNoRow(page: Page, texts: string[]): Promise<void> {
 export async function openInVolView(page: Page): Promise<VolViewLaunch> {
   const button = page.locator('.open-in-volview');
   await expect(button, 'Open-in-VolView button not visible').toBeVisible();
-  const popupPromise = page.waitForEvent('popup');
+  const launch = watchLaunch(page);
   await button.click();
   const prompt = page.locator('.modal-content:has-text("Will open newest VolView session")');
   const first = await Promise.race([
-    popupPromise.then(() => 'popup' as const),
+    launch.popup.then(() => 'popup' as const),
     prompt.waitFor({ state: 'visible' }).then(() => 'prompt' as const),
   ]);
   if (first === 'prompt') {
     await page.locator('#g-confirm-button').click();
   }
-  return toLaunch(popupPromise);
+  return toLaunch(launch);
 }
 
 // Open from the item page (the single-item gesture).
@@ -162,9 +196,9 @@ export async function openFromItemPage(page: Page, itemId: string): Promise<VolV
   await page.goto(`${CONFIG.baseURL}/#item/${itemId}`, { waitUntil: 'domcontentloaded' });
   const button = page.locator('.open-in-volview');
   await expect(button, 'no Open-in-VolView on the item page').toBeVisible();
-  const popupPromise = page.waitForEvent('popup');
+  const launch = watchLaunch(page);
   await button.click();
-  return toLaunch(popupPromise);
+  return toLaunch(launch);
 }
 
 // Drill through rows whose navigate is another item list (patient → study);
@@ -180,7 +214,7 @@ export async function drillRowNav(page: Page, rowTexts: string[]): Promise<VolVi
   const lastText = rowTexts[rowTexts.length - 1];
   const last = rowByTexts(page, [lastText]).first();
   await expect(last, `no final row containing "${lastText}"`).toBeVisible();
-  const popupPromise = page.waitForEvent('popup');
+  const launch = watchLaunch(page);
   await last.locator('a.g-item-list-link').first().click();
-  return toLaunch(popupPromise);
+  return toLaunch(launch);
 }

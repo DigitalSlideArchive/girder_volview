@@ -98,10 +98,12 @@ doesn't mark the rest as unrun.
 
 The DICOM fixtures use real IDC data (ACRIN NSCLC FDG-PET/CT, CC-BY): two
 complete pinned studies, `patient-01/study-01/{CT,PET}` and
-`patient-02/study-01/{CT,PET}`, at 12 slices per series. Each grouped scenario
-gets its own uploaded copy under the run root, with `meta.dicom.*` populated by
-girder_volview, plus `e2e/fixtures/dicom.large_image_config.yaml` so the folder
-groups into filterable series rows.
+`patient-02/study-01/{CT,PET}`. Every series is uploaded whole (69 evenly
+spaced slices each, 276 files per copy), never cut down, so VolView sees one
+regular volume per series. Each grouped scenario gets its own uploaded copy
+under the run root, with `meta.dicom.*` populated by girder_volview, plus
+`e2e/fixtures/dicom.large_image_config.yaml` so the folder groups into
+filterable series rows.
 
 These fixtures are uploaded directly and live in the running user's own folders.
 The optional manual-test tier from `e2e/seed/seed.py seed` arrives the other way,
@@ -128,7 +130,17 @@ The stack must already be running (see `docs/development.md`); `script/deploy`
 only swaps the code it serves. `script/girder-volview.override.yml` re-points
 the `/opt/girder_volview` mount at the worktree (or compat baseline) being
 deployed. The layers this repo adds to the upstream stack are listed in
-`.env.example`'s `DSA_COMPOSE_FILES`.
+`.env.example`'s `DSA_COMPOSE_FILES`. `script/deploy` adds
+`script/hardened.override.yml` itself when an older `.env` omits it, since the
+suites require anonymous access to be disabled (see
+[Anonymous access](./admin.md#anonymous-access)).
+
+Every run starts with a preflight that takes seconds and reports every problem
+it finds before anything is deployed: missing tools (`uv`, `npm`, `docker`, ...)
+or Playwright install, a `CLI_REPO` without `cli_list.json` or
+`examples/cli_list.json`, a missing paired VolView checkout, a missing compose
+file, or a deploy that would allow anonymous access. Run only that check with
+`bash e2e/scripts/compat.sh --preflight`.
 
 What the harness needs beyond `.env`:
 

@@ -2,7 +2,16 @@
 # Build and register the radiology image, or the opt-in development examples.
 #
 # Usage:
-#   script/ensure-radiology-cli [--examples]
+#   script/ensure-radiology-cli [--examples] [--build-only]
+#
+#   --examples    the examples target and its manifest instead of the default
+#   --build-only  make sure the image is current, then stop before Girder
+#
+# The image is (re)built when it is missing or when it was built from a
+# different CLI_REPO tree than the one checked out now. Each build is stamped
+# with the label org.opencontainers.image.revision=<CLI_REPO HEAD>, plus a
+# "-dirty-<hash>" suffix for uncommitted changes, and that stamp is compared on
+# every run.
 #
 # Env overrides:
 #   GIRDER_URL       default http://localhost:8080
@@ -35,20 +44,33 @@ CLI_IMAGE=${CLI_IMAGE:-volview-radiology-cli:latest}
 DEMO_FOLDER=${DEMO_FOLDER:-}
 CLI_MANIFEST="$CLI_REPO/cli_list.json"
 BUILD_TARGET=()
-case "${1:-}" in
-    '') [ "$#" -eq 0 ] || exit 2 ;;
-    --examples)
-        [ "$#" -eq 1 ] || exit 2
-        if [ "${CLI_EXAMPLES_IMAGE:-volview-cli-examples:latest}" = "$CLI_IMAGE" ]; then
-            echo "CLI_IMAGE and CLI_EXAMPLES_IMAGE must be different" >&2
-            exit 1
-        fi
-        CLI_IMAGE=${CLI_EXAMPLES_IMAGE:-volview-cli-examples:latest}
-        CLI_MANIFEST="$CLI_REPO/examples/cli_list.json"
-        BUILD_TARGET=(--target examples)
-        ;;
-    *) echo "Usage: $0 [--examples]" >&2; exit 2 ;;
-esac
+EXAMPLES=0
+BUILD_ONLY=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --examples) EXAMPLES=1 ;;
+        --build-only) BUILD_ONLY=1 ;;
+        *) echo "Usage: $0 [--examples] [--build-only]" >&2; exit 2 ;;
+    esac
+    shift
+done
+if [ "$EXAMPLES" = 1 ]; then
+    if [ "${CLI_EXAMPLES_IMAGE:-volview-cli-examples:latest}" = "$CLI_IMAGE" ]; then
+        echo "CLI_IMAGE and CLI_EXAMPLES_IMAGE must be different" >&2
+        exit 1
+    fi
+    CLI_IMAGE=${CLI_EXAMPLES_IMAGE:-volview-cli-examples:latest}
+    CLI_MANIFEST="$CLI_REPO/examples/cli_list.json"
+    BUILD_TARGET=(--target examples)
+fi
+
+if [ ! -f "$CLI_MANIFEST" ]; then
+    echo "    !! $CLI_MANIFEST does not exist." >&2
+    echo "       CLI_REPO ($CLI_REPO) is not a volview-radiology-cli checkout, or it" >&2
+    echo "       predates this manifest: update it (git -C \"$CLI_REPO\" pull) or point" >&2
+    echo "       CLI_REPO in .env at a current checkout (see .env.example)." >&2
+    exit 1
+fi
 
 # The image manifest is the sole task inventory.
 REQUIRED_TASK_TEXT=$(python3 - "$CLI_MANIFEST" <<'PY'
@@ -65,15 +87,60 @@ PY
 )
 mapfile -t REQUIRED_TASKS <<< "$REQUIRED_TASK_TEXT"
 
-if docker image inspect "$CLI_IMAGE" >/dev/null 2>&1; then
-    echo "==> [1/4] image $CLI_IMAGE present"
+REVISION_LABEL=org.opencontainers.image.revision
+
+# The CLI_REPO tree an image built now would come from: HEAD, plus a hash of
+# the uncommitted changes and untracked files when the tree is dirty. Prints
+# nothing when CLI_REPO is not a git checkout.
+cli_tree_revision() {
+    local head dirty
+    head=$(git -C "$CLI_REPO" rev-parse HEAD 2>/dev/null) || return 0
+    if [ -z "$(git -C "$CLI_REPO" status --porcelain --untracked-files=all)" ]; then
+        printf '%s\n' "$head"
+        return 0
+    fi
+    dirty=$( (
+        cd "$CLI_REPO"
+        git diff --no-ext-diff --no-textconv --binary HEAD
+        git ls-files --others --exclude-standard -z | LC_ALL=C sort -z \
+            | xargs -0 -r sha256sum
+    ) | sha256sum | cut -c1-12)
+    printf '%s-dirty-%s\n' "$head" "$dirty"
+}
+
+image_revision() {
+    local value
+    value=$(docker image inspect "$CLI_IMAGE" \
+        --format "{{index .Config.Labels \"$REVISION_LABEL\"}}" 2>/dev/null) || return 0
+    [ "$value" = "<no value>" ] || printf '%s\n' "$value"
+}
+
+WANT_REVISION=$(cli_tree_revision)
+if ! docker image inspect "$CLI_IMAGE" >/dev/null 2>&1; then
+    REBUILD="image $CLI_IMAGE missing"
+elif [ -z "$WANT_REVISION" ]; then
+    echo "    (CLI_REPO is not a git checkout; cannot tell whether $CLI_IMAGE is current)" >&2
+    REBUILD=
 else
-    echo "==> [1/4] image $CLI_IMAGE missing — building from $CLI_REPO"
+    HAVE_REVISION=$(image_revision)
+    if [ "$HAVE_REVISION" = "$WANT_REVISION" ]; then
+        REBUILD=
+    else
+        REBUILD="image $CLI_IMAGE was built from ${HAVE_REVISION:-an unstamped tree}, CLI_REPO is at $WANT_REVISION"
+    fi
+fi
+
+if [ -z "$REBUILD" ]; then
+    echo "==> [1/4] image $CLI_IMAGE present${WANT_REVISION:+ and current ($WANT_REVISION)}"
+else
+    echo "==> [1/4] $REBUILD — building from $CLI_REPO"
     if [ ! -f "$CLI_REPO/Dockerfile" ]; then
         echo "    !! no Dockerfile at $CLI_REPO — cannot build $CLI_IMAGE" >&2
         exit 1
     fi
-    (cd "$CLI_REPO" && docker build "${BUILD_TARGET[@]}" -t "$CLI_IMAGE" .)
+    LABEL_ARGS=()
+    [ -z "$WANT_REVISION" ] || LABEL_ARGS=(--label "$REVISION_LABEL=$WANT_REVISION")
+    (cd "$CLI_REPO" && docker build "${BUILD_TARGET[@]}" "${LABEL_ARGS[@]}" -t "$CLI_IMAGE" .)
 fi
 
 docker run --rm "$CLI_IMAGE" --list_cli | REQUIRED="${REQUIRED_TASKS[*]}" \
@@ -82,6 +149,11 @@ listed = set(json.load(sys.stdin))
 required = set(os.environ["REQUIRED"].split())
 if listed != required:
     raise SystemExit(f"Image tasks {sorted(listed)} differ from manifest {sorted(required)}. Rebuild the image.")'
+
+if [ "$BUILD_ONLY" = 1 ]; then
+    echo "==> Done: $CLI_IMAGE is current (--build-only: not registered)"
+    exit 0
+fi
 
 echo "==> [2/4] waiting for Girder at $GIRDER_URL"
 girder_up=
@@ -289,11 +361,24 @@ fi
 
 echo "==> [4/4] verifying $CLI_IMAGE tasks are registered"
 TASKS_URL="$GIRDER_URL/api/v1/folder/$DEMO_FOLDER/volview_processing/tasks"
-TASKS_JSON=$(curl -sf -H @"$TOKEN_HEADER" "$TASKS_URL") || {
-    echo "    !! could not read $TASKS_URL" \
+TASKS_BODY=$(mktemp)
+trap 'rm -f "$AUTH_HEADER" "${TOKEN_HEADER:-}" "$TASKS_BODY"' EXIT
+TASKS_STATUS=$(curl -s -o "$TASKS_BODY" -w '%{http_code}' -H @"$TOKEN_HEADER" "$TASKS_URL") \
+    || TASKS_STATUS=000
+if [ "$TASKS_STATUS" = 400 ] && grep -q 'No matching route' "$TASKS_BODY"; then
+    # Backends that predate /volview_processing (e.g. older compat baselines)
+    # cannot list tasks; slicer_cli_web's own registration was checked above.
+    echo "    (the deployed girder_volview has no /volview_processing routes;" \
+         "skipping the VolView task-list check)"
+    echo "==> Done: $CLI_IMAGE tasks registered (VolView task list not checked)"
+    exit 0
+fi
+if [ "$TASKS_STATUS" != 200 ]; then
+    echo "    !! could not read $TASKS_URL (HTTP $TASKS_STATUS)" \
          "(check DEMO_FOLDER=$DEMO_FOLDER exists and is accessible)" >&2
     exit 1
-}
+fi
+TASKS_JSON=$(cat "$TASKS_BODY")
 # Display titles can differ from executable names; match the registered item IDs.
 CLI_TASKS_JSON=$(curl -sf -G -H @"$TOKEN_HEADER" \
     --data-urlencode "folder=$TASK_FOLDER" "$GIRDER_URL/api/v1/slicer_cli_web/cli") || {
