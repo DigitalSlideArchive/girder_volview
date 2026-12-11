@@ -91,6 +91,11 @@ function record(
   zip: Awaited<ReturnType<typeof fetchZipSummary>>,
   session?: { sessionItemId: string; sessionItemName: string }
 ): void {
+  // Name the session format this run actually exercised.
+  // eslint-disable-next-line no-console
+  console.log(
+    `[compat] capture ${id}: session manifest version ${zip.version ?? '(none recorded)'}`
+  );
   appendGesture({
     id,
     folderId,

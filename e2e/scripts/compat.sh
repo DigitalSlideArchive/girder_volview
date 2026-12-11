@@ -106,6 +106,26 @@ export CLI_EXAMPLES_IMAGE=${CLI_EXAMPLES_IMAGE:-volview-cli-examples:latest}
 #
 # Everything here was once found only after one or two full deploys. Report all
 # of it at once, before anything touches the stack.
+# The running stack's core.disable_anonymous_access (true/false), read as the
+# admin the suites log in as; prints nothing when it cannot be read. Anonymous
+# requests cannot tell: they get empty listings, not errors. Credentials stay
+# off the command line.
+live_anonymous_setting() {
+    GIRDER_URL=${GIRDER_URL:-http://localhost:8080} python3 - <<'PY' 2>/dev/null || true
+import base64, json, os, urllib.request
+api = os.environ["GIRDER_URL"].rstrip("/") + "/api/v1"
+basic = base64.b64encode(
+    f"{os.environ.get('DSA_ADMIN_USER', 'admin')}:{os.environ.get('DSA_ADMIN_PASS', 'password')}".encode()
+).decode()
+def get(path, headers):
+    with urllib.request.urlopen(urllib.request.Request(api + path, headers=headers), timeout=10) as r:
+        return json.load(r)
+token = get("/user/authentication", {"Authorization": "Basic " + basic})["authToken"]["token"]
+value = get("/system/setting?key=core.disable_anonymous_access", {"Girder-Token": token})
+print("true" if value is True else "false")
+PY
+}
+
 preflight() {
     local problems=() tool f files volview
     local example="see .env.example"
@@ -161,9 +181,9 @@ preflight() {
         else
             problems+=("$files")
         fi
-    elif [[ $(curl -s -o /dev/null -w '%{http_code}' "${GIRDER_URL:-http://localhost:8080}/api/v1/collection?limit=1") == 200 ]]; then
+    elif [[ $(live_anonymous_setting) == false ]]; then
         # --skip-deploy keeps whatever the stack was last deployed with.
-        problems+=("the running stack answers anonymous requests, but $anonymous. Deploy without --skip-deploy so script/hardened.override.yml is layered")
+        problems+=("the running stack allows anonymous access, but $anonymous. Deploy without --skip-deploy so script/hardened.override.yml is layered")
     fi
 
     if [[ ${#problems[@]} -gt 0 ]]; then

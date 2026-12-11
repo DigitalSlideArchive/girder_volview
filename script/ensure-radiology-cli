@@ -361,11 +361,24 @@ fi
 
 echo "==> [4/4] verifying $CLI_IMAGE tasks are registered"
 TASKS_URL="$GIRDER_URL/api/v1/folder/$DEMO_FOLDER/volview_processing/tasks"
-TASKS_JSON=$(curl -sf -H @"$TOKEN_HEADER" "$TASKS_URL") || {
-    echo "    !! could not read $TASKS_URL" \
+TASKS_BODY=$(mktemp)
+trap 'rm -f "$AUTH_HEADER" "${TOKEN_HEADER:-}" "$TASKS_BODY"' EXIT
+TASKS_STATUS=$(curl -s -o "$TASKS_BODY" -w '%{http_code}' -H @"$TOKEN_HEADER" "$TASKS_URL") \
+    || TASKS_STATUS=000
+if [ "$TASKS_STATUS" = 400 ] && grep -q 'No matching route' "$TASKS_BODY"; then
+    # Backends that predate /volview_processing (e.g. older compat baselines)
+    # cannot list tasks; slicer_cli_web's own registration was checked above.
+    echo "    (the deployed girder_volview has no /volview_processing routes;" \
+         "skipping the VolView task-list check)"
+    echo "==> Done: $CLI_IMAGE tasks registered (VolView task list not checked)"
+    exit 0
+fi
+if [ "$TASKS_STATUS" != 200 ]; then
+    echo "    !! could not read $TASKS_URL (HTTP $TASKS_STATUS)" \
          "(check DEMO_FOLDER=$DEMO_FOLDER exists and is accessible)" >&2
     exit 1
-}
+fi
+TASKS_JSON=$(cat "$TASKS_BODY")
 # Display titles can differ from executable names; match the registered item IDs.
 CLI_TASKS_JSON=$(curl -sf -G -H @"$TOKEN_HEADER" \
     --data-urlencode "folder=$TASK_FOLDER" "$GIRDER_URL/api/v1/slicer_cli_web/cli") || {
