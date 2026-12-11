@@ -126,9 +126,17 @@ volview_pin_sha() {
     [[ -f $pkg ]] || die "baseline tree has no web_client/package.json: $pkg"
     version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dependencies"]["volview"])' "$pkg" 2>/dev/null) || \
         die "could not read dependencies.volview from $pkg"
-    [[ $version =~ ([0-9a-f]{40}) ]] || \
-        die "the baseline pins volview@$version, which carries no commit sha. Set COMPAT_BASELINE_VOLVIEW_SHA to the commit it was built from."
-    printf '%s\n' "${BASH_REMATCH[1]}"
+    # Dev builds carry their sha in the version; releases record it as the
+    # published gitHead.
+    if [[ $version =~ ([0-9a-f]{40}) ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        return
+    fi
+    local head
+    head=$(npm view "volview@$version" gitHead 2>/dev/null) || true
+    [[ $head =~ ^[0-9a-f]{40}$ ]] || \
+        die "the baseline pins volview@$version, which carries no commit sha and has no published gitHead. Set COMPAT_BASELINE_VOLVIEW_SHA to the commit it was built from."
+    printf '%s\n' "$head"
 }
 
 # ---------------------------------------------------------------- branch side
