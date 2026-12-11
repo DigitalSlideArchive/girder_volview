@@ -66,7 +66,9 @@ DSA_COMPOSE_PROJECT=${DSA_COMPOSE_PROJECT:-dsa-plus}
 
 # Compose files defining the stack, colon-separated. Set DSA_COMPOSE_FILES to
 # include additional project files such as docker-compose.minio.yml.
-DSA_COMPOSE_FILES=${DSA_COMPOSE_FILES:-$DSA_DEVOPS/dsa/docker-compose.yml:$DSA_DEVOPS/with-dive-volview/docker-compose.override.yml}
+# script/compose-files adds script/hardened.override.yml unless
+# DSA_DISABLE_ANONYMOUS_ACCESS=false: the e2e suites require that layer.
+DSA_COMPOSE_FILES=$("$SCRIPT_DIR/compose-files")
 
 # Client deploy mode: pack (faithful, default) or link (fast docker-cp).
 MODE=pack

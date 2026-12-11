@@ -31,11 +31,16 @@ set -euo pipefail
 # detached worktree created on demand.
 #
 # Usage: compat.sh [--phase all|capture|verify|current] [--skip-deploy] [--link] [--keep]
+#                  [--preflight]
 #
 #   --phase        which half to run (default all)
 #   --skip-deploy  don't deploy (the stack already serves the right code)
 #   --link         pass --link to script/deploy (fast client copy; default pack)
 #   --keep         keep the run folder + state after verify (iteration)
+#   --preflight    only check the machine setup (.env, tools, checkouts), then exit
+#
+# Every run starts with that preflight, so a stale .env or checkout fails in
+# seconds instead of after a deploy.
 #
 # Env overrides: COMPAT_BASELINE_REF (baseline ref instead of the integration
 # branch), COMPAT_NO_FETCH, COMPAT_OLD_CHECKOUT/COMPAT_OLD_SHA,
@@ -52,6 +57,7 @@ PHASE=all
 SKIP_DEPLOY=0
 LINK_FLAG=""
 KEEP=0
+PREFLIGHT_ONLY=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -59,6 +65,7 @@ while [[ $# -gt 0 ]]; do
         --skip-deploy) SKIP_DEPLOY=1; shift ;;
         --link) LINK_FLAG=--link; shift ;;
         --keep) KEEP=1; shift ;;
+        --preflight) PREFLIGHT_ONLY=1; shift ;;
         -h|--help) sed -n '/^# Usage:/,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown flag: $1" >&2; exit 2 ;;
     esac
@@ -95,8 +102,77 @@ fi
 export CLI_IMAGE=${CLI_IMAGE:-volview-radiology-cli:latest}
 export CLI_EXAMPLES_IMAGE=${CLI_EXAMPLES_IMAGE:-volview-cli-examples:latest}
 
-[[ -x $DEPLOY ]] || die "deploy script not found/executable: $DEPLOY (set COMPAT_DEPLOY)"
-command -v uv >/dev/null || die "uv is required (seed.py seed-small runs via 'uv run')"
+# ------------------------------------------------------------------ preflight
+#
+# Everything here was once found only after one or two full deploys. Report all
+# of it at once, before anything touches the stack.
+preflight() {
+    local problems=() tool f files volview
+    local example="see .env.example"
+
+    [[ -f $REPO/.env ]] || problems+=("no $REPO/.env: cp .env.example .env and edit it")
+    [[ -x $DEPLOY ]] || problems+=("deploy script not found/executable: $DEPLOY (set COMPAT_DEPLOY)")
+
+    # uv runs seed.py, npm/npx run Playwright, docker runs the CLI images.
+    for tool in uv npm npx docker python3 curl git; do
+        command -v "$tool" >/dev/null || problems+=("'$tool' is not on PATH")
+    done
+    [[ -x $E2E/node_modules/.bin/playwright ]] || \
+        problems+=("Playwright is not installed: cd e2e && npm ci && npm run install-browser")
+
+    # script/ensure-radiology-cli --examples runs in every phase and reads both
+    # manifests.
+    if [[ -z ${CLI_REPO:-} ]]; then
+        problems+=("CLI_REPO is not set ($example)")
+    else
+        for f in cli_list.json examples/cli_list.json; do
+            [[ -f $CLI_REPO/$f ]] || problems+=("$CLI_REPO/$f is missing: update the volview-radiology-cli checkout (git -C $CLI_REPO pull) or point CLI_REPO at a current one ($example)")
+        done
+    fi
+
+    if [[ $PHASE == all || $PHASE == verify || $PHASE == current ]]; then
+        volview=${COMPAT_BRANCH_VOLVIEW:-$(basename "$REPO")}
+        if [[ $volview != /* && ! -d $volview && -z ${VOLVIEW_ROOT:-} ]]; then
+            problems+=("VOLVIEW_ROOT is not set ($example)")
+        else
+            volview=$(resolve_volview "$volview")
+            [[ -f $volview/package.json ]] || problems+=("no paired VolView checkout at $volview: create it, or set COMPAT_BRANCH_VOLVIEW to a path or a \$VOLVIEW_ROOT-relative name (the default is the VolView worktree named like this one, $(basename "$REPO"))")
+        fi
+    fi
+
+    # The Playwright global setup refuses a stack that allows anonymous access.
+    # script/hardened.override.yml turns it off, and script/deploy layers that
+    # file unless DSA_DISABLE_ANONYMOUS_ACCESS=false.
+    local anonymous="the e2e global setup requires core.disable_anonymous_access=true"
+    case ${DSA_DISABLE_ANONYMOUS_ACCESS:-true} in
+        true) ;;
+        false) problems+=("DSA_DISABLE_ANONYMOUS_ACCESS=false, but $anonymous. Unset it or set it to true ($example)") ;;
+        *) problems+=("DSA_DISABLE_ANONYMOUS_ACCESS must be true or false, not '$DSA_DISABLE_ANONYMOUS_ACCESS' ($example)") ;;
+    esac
+    if [[ $SKIP_DEPLOY -eq 0 ]]; then
+        if [[ -z ${DSA_DEVOPS:-} ]]; then
+            problems+=("DSA_DEVOPS is not set ($example)")
+        elif files=$("$REPO/script/compose-files" 2>&1); then
+            [[ :$files: == *"/hardened.override.yml:"* ]] || \
+                problems+=("the deploy would not layer script/hardened.override.yml, but $anonymous ($example)")
+            while IFS= read -r f; do
+                [[ -z $f || -f $f ]] || problems+=("compose file does not exist: $f (check DSA_COMPOSE_FILES; $example)")
+            done <<< "${files//:/$'\n'}"
+        else
+            problems+=("$files")
+        fi
+    elif [[ $(curl -s -o /dev/null -w '%{http_code}' "${GIRDER_URL:-http://localhost:8080}/api/v1/collection?limit=1") == 200 ]]; then
+        # --skip-deploy keeps whatever the stack was last deployed with.
+        problems+=("the running stack answers anonymous requests, but $anonymous. Deploy without --skip-deploy so script/hardened.override.yml is layered")
+    fi
+
+    if [[ ${#problems[@]} -gt 0 ]]; then
+        echo "compat: preflight failed; nothing was deployed:" >&2
+        printf 'compat:   - %s\n' "${problems[@]}" >&2
+        exit 1
+    fi
+    echo "compat: preflight passed"
+}
 
 resolve_volview() {
     local arg=$1
@@ -118,6 +194,9 @@ require_volview_sha() {
     [[ $actual = "$expected" ]] || \
         die "$label VolView is at $actual, but expected $expected ($checkout)"
 }
+
+preflight
+[[ $PREFLIGHT_ONLY -eq 0 ]] || exit 0
 
 # Read the baseline client sha from the backend's dependency pin.
 volview_pin_sha() {

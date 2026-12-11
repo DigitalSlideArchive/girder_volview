@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Print the compose files script/deploy layers, colon-separated, in order.
+#
+# Reads the caller's environment (script/deploy and e2e/scripts/compat.sh
+# source .env first):
+#   DSA_COMPOSE_FILES   the configured layers; defaults to the upstream DSA pair
+#   DSA_DEVOPS          for that default
+#   DSA_DISABLE_ANONYMOUS_ACCESS   true (default) or false
+#
+# script/hardened.override.yml is always layered, immediately before
+# script/girder-volview.override.yml (or last when that is absent), unless
+# DSA_DISABLE_ANONYMOUS_ACCESS=false. The e2e suites need it, so it must not
+# depend on each .env listing it. A list that already names a
+# hardened.override.yml is left as it is.
+
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+HARDENED="$SCRIPT_DIR/hardened.override.yml"
+
+case "${DSA_DISABLE_ANONYMOUS_ACCESS:-true}" in
+    true|false) ;;
+    *) echo "DSA_DISABLE_ANONYMOUS_ACCESS must be true or false, not '$DSA_DISABLE_ANONYMOUS_ACCESS' (see .env.example)" >&2
+       exit 1 ;;
+esac
+
+if [ -z "${DSA_COMPOSE_FILES:-}" ]; then
+    : "${DSA_DEVOPS:?not set — copy .env.example to .env and point DSA_DEVOPS at digital_slide_archive/devops}"
+    DSA_COMPOSE_FILES=$DSA_DEVOPS/dsa/docker-compose.yml:$DSA_DEVOPS/with-dive-volview/docker-compose.override.yml
+fi
+
+IFS=: read -r -a files <<< "$DSA_COMPOSE_FILES"
+
+if [ "${DSA_DISABLE_ANONYMOUS_ACCESS:-true}" = true ]; then
+    listed=0
+    for f in "${files[@]}"; do
+        [ "$(basename "$f")" != hardened.override.yml ] || listed=1
+    done
+    if [ "$listed" = 0 ]; then
+        out=()
+        inserted=0
+        for f in "${files[@]}"; do
+            if [ "$inserted" = 0 ] && [ "$(basename "$f")" = girder-volview.override.yml ]; then
+                out+=("$HARDENED")
+                inserted=1
+            fi
+            out+=("$f")
+        done
+        [ "$inserted" = 1 ] || out+=("$HARDENED")
+        files=("${out[@]}")
+    fi
+fi
+
+(IFS=:; printf '%s\n' "${files[*]}")

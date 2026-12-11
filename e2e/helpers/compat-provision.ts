@@ -10,7 +10,8 @@ import { CompatState, FixtureFolder, FixtureId } from './compat-state';
 
 // Provision one run root containing an isolated folder for every scenario.
 // NRRD fixtures are generated in memory; grouped fixtures plain-upload cached
-// IDC DICOM slices and an item-list config that groups on meta.dicom.*.
+// IDC DICOM series, every instance of each, and an item-list config that
+// groups on meta.dicom.*.
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const SEED_CLI = path.resolve(__dirname, '..', 'seed', 'seed.py');
@@ -25,7 +26,7 @@ const DICOM_DRILLDOWN_CONFIG = path.resolve(
 function seedSmallDicom(folderId: string): void {
   // eslint-disable-next-line no-console
   console.log(`[compat] seeding small DICOM tier into folder ${folderId} (uv run seed.py)`);
-  execFileSync('uv', ['run', SEED_CLI, 'seed-small', '--folder-id', folderId, '--slices', '12'], {
+  execFileSync('uv', ['run', SEED_CLI, 'seed-small', '--folder-id', folderId], {
     cwd: REPO_ROOT,
     stdio: 'inherit',
     env: {

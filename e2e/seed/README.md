@@ -27,7 +27,10 @@ user's own folders — a different place entirely, never these collections. Keep
 it that way: one study's slices should never span both paths.
 
 The trial collections mirror one another: three patients, two studies per
-patient, and CT plus PET in every study. Only the second collection receives
+patient, and CT plus PET in every study. Every series is the complete source
+series from IDC, every instance of it, so each one samples a single regular
+volume as published. `fetch` checks each pinned series against its manifest
+instance count and its slice spacing. Only the second collection receives
 `.large_image_config.yaml`, in both `patients/` and `ultrasound/`. The Trial and
 Developer ultrasound folders do not use large-image filtering.
 
@@ -52,7 +55,8 @@ docker compose -p dsa-plus -f docker-compose.minio.yml up -d
 The bucket lives in the `dsa-plus_minio-data` Docker volume. The volume belongs
 to the Compose project, not to a checkout, so every worktree sees the same
 seeded bucket. `docker compose down -v` deletes it; `uv run seed.py stage`
-uploads the objects again, since it skips only keys already in the bucket.
+uploads the objects again. It skips a key only when the bucket object already
+holds the same bytes, and it removes `trial/` keys the plan no longer names.
 
 Then prepare and seed:
 
@@ -85,8 +89,15 @@ uv run seed.py verify
 ```
 
 `reset` deletes the collections. Use `reset --bucket` to also empty MinIO.
-`stage --max-slices N` controls the number of CT/PET instances per series; the
-default is 40.
+
+Series are never cut down: a volume with slices dropped out of it no longer
+samples one regular grid, and VolView warns that it "does not sample one
+regular volume". Seeds before this change staged 40 of each series' slices at a
+fractional stride. To replace them, run `stage` (it overwrites the changed keys
+and removes the extra ones), then `reseed` and `verify`; `verify` fails while a
+series folder holds fewer items than the manifest's `instanceCount`. To make
+seeding faster, pin smaller real series in `manifest/series.json` rather than
+dropping instances.
 
 Upgrading from a seed that used the old unqualified collection names (`Trial`,
 `Developer`) leaves those behind: `reset` only deletes the collections this

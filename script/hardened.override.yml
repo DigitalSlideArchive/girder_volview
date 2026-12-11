@@ -1,7 +1,8 @@
 # Disables anonymous access by default.
 #
-# Listed in DSA_COMPOSE_FILES (see .env.example) before
-# girder-volview.override.yml.
+# script/deploy always layers this file, immediately before
+# girder-volview.override.yml, unless DSA_DISABLE_ANONYMOUS_ACCESS=false (see
+# script/compose-files and .env.example). The e2e suites require it.
 services:
   girder:
     environment:

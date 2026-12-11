@@ -156,6 +156,9 @@ SMALL_TIER_SLOTS = {
 }
 
 # Skip scouts/topograms and keep each series small enough to seed quickly.
+# Series are always seeded whole: a volume cut down to fewer slices stops
+# sampling one regular grid, and VolView warns about it. To seed faster, pin
+# smaller real series here rather than dropping instances.
 CT_MIN_INSTANCES = 40
 CT_SIZE_MB = (5, 90)
 PT_SIZE_MB = (2, 60)
@@ -636,7 +639,19 @@ def verify_fetch(picks: list[dict]) -> None:
                     log(f"  clip-{i:02d}: {frames} frames OK")
         else:
             slot = f"{p['patient_slot']}/{p['study_slot']}/{p['modality_slot']}"
-            log(f"  {slot}: {len(files)} slices")
+            if len(files) != p["instanceCount"]:
+                problems.append(
+                    f"{slot}: {len(files)} instances, "
+                    f"manifest pins {p['instanceCount']}"
+                )
+                continue
+            # VolView warns about a series that does not sample one regular
+            # volume. Pinned series must be regular as published.
+            spacing = spacing_problem(slice_positions(files))
+            if spacing:
+                problems.append(f"{slot}: {spacing} (pin a regular series)")
+                continue
+            log(f"  {slot}: {len(files)} slices, evenly spaced")
 
     if problems:
         for problem in problems:
@@ -745,7 +760,7 @@ Regenerate this file with `uv run seed.py fetch`.
 
 
 def sorted_slices(files: list[Path]) -> list[Path]:
-    """Order a series by InstanceNumber so subsampling stays anatomically sane."""
+    """Order a series by InstanceNumber, then file name."""
     import pydicom
 
     def key(path: Path):
@@ -758,16 +773,62 @@ def sorted_slices(files: list[Path]) -> list[Path]:
     return sorted(files, key=key)
 
 
-def subsample(files: list[Path], limit: int) -> list[Path]:
-    """Take at most `limit` files at a uniform stride.
+def series_instances(pick: dict) -> list[Path]:
+    """Every instance of a pinned trial series, in InstanceNumber order.
 
-    Uniform stride keeps slice spacing constant, so the volume stays valid --
-    just coarser. Taking the first N would truncate the anatomy instead.
+    The seeded series is the complete source series: a count that differs from
+    the manifest's instanceCount means the local cache is incomplete, never that
+    a subset was chosen.
     """
-    if limit <= 0 or len(files) <= limit:
-        return files
-    stride = len(files) / limit
-    return [files[int(i * stride)] for i in range(limit)]
+    uid = pick["SeriesInstanceUID"]
+    files = sorted_slices(list(series_dir(uid).glob("*.dcm")))
+    if not files:
+        die(f"Missing local files for {uid}. Run `seed.py fetch`.")
+    if len(files) != pick["instanceCount"]:
+        die(
+            f"{uid} has {len(files)} local instances, but the manifest pins "
+            f"{pick['instanceCount']}. Re-run `seed.py fetch --force`."
+        )
+    return files
+
+
+# Relative tolerance on the gap between adjacent slices. Scanner positions are
+# rounded to a few decimals (one PET series here alternates 3.27 and 3.29 mm).
+SPACING_TOLERANCE = 0.02
+
+
+def slice_positions(files: list[Path]) -> list[float]:
+    """Each slice's distance along the series normal, sorted."""
+    import pydicom
+
+    positions = []
+    for path in files:
+        ds = pydicom.dcmread(path, stop_before_pixels=True)
+        row, col = (
+            [float(v) for v in ds.ImageOrientationPatient[:3]],
+            [float(v) for v in ds.ImageOrientationPatient[3:]],
+        )
+        normal = (
+            row[1] * col[2] - row[2] * col[1],
+            row[2] * col[0] - row[0] * col[2],
+            row[0] * col[1] - row[1] * col[0],
+        )
+        origin = [float(v) for v in ds.ImagePositionPatient]
+        positions.append(sum(n * o for n, o in zip(normal, origin, strict=True)))
+    return sorted(positions)
+
+
+def spacing_problem(positions: list[float]) -> str | None:
+    """Why these slice positions do not sample one regular grid, or None."""
+    if len(positions) < 2:
+        return None
+    gaps = [b - a for a, b in zip(positions[:-1], positions[1:], strict=True)]
+    smallest, largest = min(gaps), max(gaps)
+    if smallest <= 0:
+        return "two slices share a position"
+    if largest - smallest > SPACING_TOLERANCE * smallest:
+        return f"slice gaps range from {smallest:.3f} to {largest:.3f} mm"
+    return None
 
 
 def file_metadata(path: Path) -> dict:
@@ -791,7 +852,7 @@ def file_metadata(path: Path) -> dict:
     return meta
 
 
-def build_staging_plan(manifest: dict, max_slices: int) -> dict:
+def build_staging_plan(manifest: dict) -> dict:
     """manifest + local files -> the exact set of objects to upload.
 
     Metadata is captured per object rather than per series: the cine clips all
@@ -808,13 +869,9 @@ def build_staging_plan(manifest: dict, max_slices: int) -> dict:
         study_modalities.setdefault(p["StudyInstanceUID"], set()).add(p["Modality"])
 
     for p in manifest["trial"]:
-        uid = p["SeriesInstanceUID"]
-        files = sorted_slices(list(series_dir(uid).glob("*.dcm")))
-        if not files:
-            die(f"Missing local files for {uid}. Run `seed.py fetch`.")
         prefix = f"trial/{p['patient_slot']}/{p['study_slot']}/{p['modality_slot']}"
         modalities = sorted(study_modalities[p["StudyInstanceUID"]])
-        for i, path in enumerate(subsample(files, max_slices)):
+        for i, path in enumerate(series_instances(p)):
             meta = file_metadata(path)
             meta["ModalitiesInStudy"] = modalities
             objects.append(
@@ -890,8 +947,8 @@ def cmd_stage(args) -> None:
         )
 
     manifest = read_manifest()
-    log(f"Building staging plan (max {args.max_slices} slices per series)...")
-    plan = build_staging_plan(manifest, args.max_slices)
+    log("Building staging plan (every instance of every series)...")
+    plan = build_staging_plan(manifest)
     log(f"  {len(plan['objects'])} objects")
 
     s3 = s3_client()
@@ -900,14 +957,29 @@ def cmd_stage(args) -> None:
         log(f"Creating bucket {BUCKET}")
         s3.create_bucket(Bucket=BUCKET)
 
-    already = set()
+    existing = {}
     paginator = s3.get_paginator("list_objects_v2")
     for page in paginator.paginate(Bucket=BUCKET):
-        already.update(o["Key"] for o in page.get("Contents", []))
+        existing.update({o["Key"]: o for o in page.get("Contents", [])})
+
+    # Older seeds staged decimated series under the same index-numbered keys,
+    # so a key that exists can hold a different slice. Keep an object only when
+    # its bytes match, and drop trial keys the plan no longer has, or `seed`
+    # would import the stale slices alongside the complete series.
+    planned = {obj["key"] for obj in plan["objects"]}
+    stale = sorted(k for k in existing if k.startswith("trial/") and k not in planned)
+    for start in range(0, len(stale), 1000):
+        s3.delete_objects(
+            Bucket=BUCKET,
+            Delete={"Objects": [{"Key": k} for k in stale[start : start + 1000]]},
+        )
+    if stale:
+        log(f"Removed {len(stale)} stale trial objects from earlier seeds.")
 
     uploaded = 0
     for obj in plan["objects"]:
-        if obj["key"] in already and not args.force:
+        listed = existing.get(obj["key"])
+        if not args.force and staged_object_matches(listed, obj["local"]):
             continue
         s3.upload_file(
             obj["local"],
@@ -923,6 +995,23 @@ def cmd_stage(args) -> None:
     already = len(plan["objects"]) - uploaded
     log(f"Uploaded {uploaded} objects ({already} already present).")
     log(f"Wrote staging plan to {STAGED_PATH}")
+
+
+def staged_object_matches(listed: dict | None, local: str) -> bool:
+    """Whether a listed bucket object already holds this local file's bytes."""
+    if listed is None or listed["Size"] != os.path.getsize(local):
+        return False
+    etag = listed["ETag"].strip('"')
+    if "-" in etag:
+        # A multipart ETag is not a content MD5. Only the large single-file
+        # examples (cine clips, developer volumes) go multipart, and their keys
+        # never change meaning, so the size match stands.
+        return True
+    digest = hashlib.md5(usedforsecurity=False)
+    with open(local, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest() == etag
 
 
 def get_setting(gc, key: str):
@@ -1299,8 +1388,8 @@ def cmd_seed_small(args) -> None:
     """Upload the small-tier slices straight into a folder (no MinIO/S3).
 
     The e2e compat provisioning calls this against its own scenario folder:
-    two complete multi-file CT+PET studies at --slices per series and flat item
-    names.
+    two complete multi-file CT+PET studies, every instance of every series, with
+    flat item names.
     girder_volview populates meta.dicom.* when each file is saved; this command
     adds the study-level modality list derived from the selected series.
     """
@@ -1310,11 +1399,12 @@ def cmd_seed_small(args) -> None:
     missing = [
         p["SeriesInstanceUID"]
         for p in picks
-        if not list(series_dir(p["SeriesInstanceUID"]).glob("*.dcm"))
+        if len(list(series_dir(p["SeriesInstanceUID"]).glob("*.dcm")))
+        != p["instanceCount"]
     ]
     if missing:
         die(
-            f"{len(missing)} small-tier series not downloaded. "
+            f"{len(missing)} small-tier series not (fully) downloaded. "
             "Run `seed.py fetch --small` first."
         )
 
@@ -1335,11 +1425,10 @@ def cmd_seed_small(args) -> None:
     uploaded, skipped = 0, 0
     try:
         for p in picks:
-            uid = p["SeriesInstanceUID"]
-            files = sorted_slices(list(series_dir(uid).glob("*.dcm")))
+            files = series_instances(p)
             slot = f"{p['patient_slot']}-{p['study_slot']}-{p['modality_slot']}"
             modalities = sorted(study_modalities[p["StudyInstanceUID"]])
-            for i, path in enumerate(subsample(files, args.slices)):
+            for i, path in enumerate(files):
                 name = f"{slot}-{i:04d}.dcm"
                 if name in existing:
                     skipped += 1
@@ -1356,7 +1445,7 @@ def cmd_seed_small(args) -> None:
                     {"ModalitiesInStudy": modalities},
                 )
                 uploaded += 1
-            log(f"  {slot}: {min(len(files), args.slices)} slices")
+            log(f"  {slot}: {len(files)} slices")
     finally:
         set_setting(gc, "large_image.auto_set", previous_auto_set)
 
@@ -1477,6 +1566,25 @@ def cmd_verify(args) -> None:
                 if sample_ct_folder is None and "CT" in series:
                     sample_ct_folder = series["CT"]
                     sample_study_folder = study
+
+    # Each series folder must hold the complete pinned series. A shortfall means
+    # an earlier, decimated staging is still being imported.
+    manifest = read_manifest()
+    for collection_name, patients_root in trial_roots.items():
+        folders = folder_path_index(gc, patients_root["_id"])
+        short = []
+        for pick in manifest["trial"]:
+            slot = (pick["patient_slot"], pick["study_slot"], pick["modality_slot"])
+            folder_id = folders.get(slot)
+            items = gc.listItem(folder_id) if folder_id else []
+            count = sum(1 for item in items if item["name"].endswith(".dcm"))
+            if count != pick["instanceCount"]:
+                short.append(f"{'/'.join(slot)} {count}/{pick['instanceCount']}")
+        check(
+            f"{collection_name}: every series complete",
+            not short,
+            ", ".join(short[:4]),
+        )
 
     if len(trial_roots) == len(TRIAL_COLLECTION_NAMES):
         signatures = {
@@ -1793,12 +1901,8 @@ def main() -> None:
         help="Only the small-tier series the e2e compat suite uploads",
     )
 
-    stage = sub.add_parser("stage", help="Lay out the bucket and push to MinIO")
-    stage.add_argument(
-        "--max-slices",
-        type=int,
-        default=40,
-        help="Slices per CT/PET series (S3 import makes one item per slice)",
+    stage = sub.add_parser(
+        "stage", help="Lay out the bucket (complete series) and push to MinIO"
     )
     stage.add_argument(
         "--force", action="store_true", help="Re-upload existing objects"
@@ -1813,13 +1917,11 @@ def main() -> None:
 
     seed_small = sub.add_parser(
         "seed-small",
-        help="Plain-upload the small-tier DICOM slices into a folder (no MinIO)",
+        help="Plain-upload the complete small-tier DICOM series into a folder "
+        "(no MinIO)",
     )
     seed_small.add_argument(
         "--folder-id", required=True, help="Girder folder to upload into"
-    )
-    seed_small.add_argument(
-        "--slices", type=int, default=3, help="Slices per series (uniform stride)"
     )
 
     fetch_retinal = sub.add_parser(

@@ -37,17 +37,23 @@ of [VolView Radiology CLI](https://github.com/PaulHax/volview-radiology-cli):
 CLI_REPO=/path/to/volview-radiology-cli
 ```
 
-`script/deploy` calls `script/ensure-radiology-cli` to build a missing radiology
-image, register its tasks, and verify they are available. Rebuild the image
-after changing its source. `CLI_IMAGE` overrides its default tag,
+`script/deploy` calls `script/ensure-radiology-cli` to build the radiology
+image, register its tasks, and verify they are available. It builds the image
+when it is missing, and rebuilds it when it was built from a different
+`CLI_REPO` tree: each build carries an `org.opencontainers.image.revision` label
+with the checkout's HEAD, plus a `-dirty-<hash>` suffix for uncommitted changes.
+Tasks are re-imported only when the image changed. `--build-only` stops after
+the image check, before Girder. `CLI_IMAGE` overrides its default tag,
 `volview-radiology-cli:latest`.
 
 Register the separate examples image with `script/ensure-radiology-cli --examples`;
 `CLI_EXAMPLES_IMAGE` overrides its default tag, `volview-cli-examples:latest`.
 The browser harness registers both images automatically.
 
-Keep anonymous access disabled for development and browser tests. Image
-registration requires Slicer CLI Web with [upstream fix #261](https://github.com/girder/slicer_cli_web/pull/261).
+Keep anonymous access disabled for development and browser tests:
+`script/deploy` layers `script/hardened.override.yml` for you (see
+[Anonymous access](./admin.md#anonymous-access)). Image registration requires
+Slicer CLI Web with [upstream fix #261](https://github.com/girder/slicer_cli_web/pull/261).
 
 For the general registration workflow, see
 [Register the image in DSA](./custom-slicer-clis.md#register-the-image-in-dsa).
