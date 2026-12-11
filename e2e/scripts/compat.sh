@@ -160,6 +160,14 @@ preflight() {
         fi
     fi
 
+    # Capture provisions .compat-state.json; verify and current read it.
+    local state=$E2E/.compat-state.json
+    if [[ ($PHASE == all || $PHASE == capture) && -f $state ]]; then
+        problems+=("$state exists from an earlier capture, and capture refuses to overwrite it: run --phase verify to finish and remove it, or delete it and its run folder")
+    elif [[ ($PHASE == verify || $PHASE == current) && ! -f $state ]]; then
+        problems+=("--phase $PHASE needs $state from a capture: run --phase all (or --phase capture first)")
+    fi
+
     # The Playwright global setup refuses a stack that allows anonymous access.
     # script/hardened.override.yml turns it off, and script/deploy layers that
     # file unless DSA_DISABLE_ANONYMOUS_ACCESS=false.
